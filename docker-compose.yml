@@ -1,0 +1,42 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: repuestos_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-repuestos}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-repuestos_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-repuestos_agent}
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./docker/init-extensions.sql:/docker-entrypoint-initdb.d/01-extensions.sql:ro
+
+  redis:
+    image: redis:7-alpine
+    container_name: repuestos_redis
+    restart: unless-stopped
+    ports:
+      - "6380:6379"
+    volumes:
+      - redis_data:/data
+
+  evolution:
+    image: atendai/evolution-api:v2.2.3
+    container_name: repuestos_evolution
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      SERVER_URL: http://127.0.0.1:8080
+      AUTHENTICATION_API_KEY: ${EVOLUTION_API_KEY:-repuestos-local-key}
+      DATABASE_ENABLED: "false"
+      CACHE_REDIS_ENABLED: "true"
+      CACHE_REDIS_URI: redis://redis:6379/2
+    depends_on:
+      - redis
+
+volumes:
+  postgres_data:
+  redis_data:
