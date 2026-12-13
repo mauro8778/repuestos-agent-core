@@ -1,9 +1,20 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { ConversationState } from '@prisma/client';
+import { ChannelType, ConversationState, NotificationType } from '@prisma/client';
 import { CatalogMatch } from '../catalog/catalog-search.service';
 import { EvolutionClient } from '../evolution/evolution.client';
+import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
+
+export interface QuotedTicketItem {
+  sku: string;
+  rawDescription: string;
+  partBrand?: string | null;
+  unitPrice: number;
+  qty: number;
+  subtotal: number;
+  isSuggested?: boolean;
+}
 
 export interface VehicleContext {
   brand?: string | null;
@@ -12,6 +23,8 @@ export interface VehicleContext {
   engine?: string | null;
   part?: string | null;
   vinOrPlate?: string | null;
+  quotedItems?: QuotedTicketItem[];
+  missingParts?: string[];
 }
 
 @Injectable()
@@ -22,6 +35,7 @@ export class HandoffService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly evolution: EvolutionClient,
+    private readonly notifications: NotificationsService,
     config: ConfigService,
   ) {
     this.takeoverHours = Number(config.get<string>('HUMAN_TAKEOVER_HOURS') ?? 12);
@@ -39,6 +53,8 @@ export class HandoffService {
   }
 
   async notifySellerAndPause(params: {
+    tenantId: string;
+    channel?: ChannelType;
     conversationId: string;
     evolutionInstance: string;
     sellerNotifyPhone: string;
@@ -47,27 +63,89 @@ export class HandoffService {
     vehicle: VehicleContext;
     reason: string;
     matchedItems?: CatalogMatch[];
+    ticketItems?: QuotedTicketItem[];
+    transcript?: string;
+    pauseBot?: boolean;
   }): Promise<void> {
-    await this.pauseConversation(params.conversationId);
+    if (params.pauseBot !== false) {
+      await this.pauseConversation(params.conversationId);
+    }
 
     const vehicleLine = [params.vehicle.brand, params.vehicle.model, params.vehicle.year, params.vehicle.engine]
       .filter(Boolean)
       .join(' ');
 
+    const ticketItems: QuotedTicketItem[] =
+      params.ticketItems && params.ticketItems.length > 0
+        ? params.ticketItems
+        : (params.matchedItems ?? []).map((m) => ({
+            sku: m.sku,
+            rawDescription: m.rawDescription,
+            partBrand: m.partBrand,
+            unitPrice: m.finalPrice,
+            qty: 1,
+            subtotal: m.finalPrice,
+          }));
+    const totalAmount = ticketItems.reduce((acc, it) => acc + it.subtotal, 0);
+    const missingParts = params.vehicle.missingParts ?? [];
+
+    const isPurchase = params.reason.toLowerCase().includes('compra');
+    await this.notifications.emitAndPersist({
+      tenantId: params.tenantId,
+      conversationId: params.conversationId,
+      channel: params.channel ?? ChannelType.WHATSAPP,
+      type: isPurchase ? NotificationType.PURCHASE_ALERT : NotificationType.HUMAN_HANDOFF,
+      title: isPurchase
+        ? `🚨 Compra detectada: ${params.customerName || params.customerPhone}`
+        : `👤 Derivación mostrador: ${params.customerName || params.customerPhone}`,
+      body: `${vehicleLine || 'Vehículo a confirmar'} · ${params.vehicle.part || 'Ver chat'}${totalAmount > 0 ? ` · Total $${totalAmount.toLocaleString('es-AR')}` : ''}`,
+      metadata: {
+        customerPhone: params.customerPhone,
+        customerName: params.customerName ?? null,
+        reason: params.reason,
+        vehicle: params.vehicle,
+        ticketItems,
+        totalAmount,
+        missingParts,
+        transcript: params.transcript ?? null,
+        matchedItems: (params.matchedItems ?? []).map((m) => ({
+          sku: m.sku,
+          partBrand: m.partBrand,
+          finalPrice: m.finalPrice,
+          rawDescription: m.rawDescription,
+        })),
+      },
+    });
+
     const itemsLines =
-      params.matchedItems && params.matchedItems.length > 0
-        ? params.matchedItems
-            .map((m) => `• ${m.sku} (${m.partBrand ?? 'Genérico'}): $${m.finalPrice.toLocaleString('es-AR')}`)
-            .join('\n')
+      ticketItems.length > 0
+        ? [
+            ...ticketItems.map(
+              (it) =>
+                `• ${it.qty}x ${it.sku} — ${it.rawDescription}${it.partBrand ? ` (${it.partBrand})` : ''} | Unit: $${it.unitPrice.toLocaleString('es-AR')} | Subt: $${it.subtotal.toLocaleString('es-AR')}`,
+            ),
+            `💰 *TOTAL: $${totalAmount.toLocaleString('es-AR')}*`,
+          ].join('\n')
         : '• Sin match automático en lista (revisar en mostrador)';
 
+    const missingBlock =
+      missingParts.length > 0
+        ? `\n❌ *Faltantes a cotizar:*\n${missingParts.map((p) => `• ${p}`).join('\n')}`
+        : null;
+
+    const transcriptBlock = params.transcript
+      ? `\n💬 *CONVERSACIÓN COMPLETA:*\n${params.transcript.slice(-1500)}`
+      : null;
+
     const summary = [
-      `🔧 *DERIVACIÓN MOSTRADOR* (${params.reason})`,
+      `🔧 *TICKET MOSTRADOR* (${params.reason})`,
       `👤 Cliente: ${params.customerName || params.customerPhone}`,
       `🚗 Vehículo: ${vehicleLine || 'A confirmar'}`,
-      `🔩 Pieza: ${params.vehicle.part || 'Ver chat'}`,
+      `🔩 Pieza(s): ${params.vehicle.part || 'Ver chat'}`,
       params.vehicle.vinOrPlate ? `🪪 Chasis/Patente: ${params.vehicle.vinOrPlate}` : null,
-      `\n📦 *Referencia catálogo:*\n${itemsLines}`,
+      `\n🧾 *Detalle de Productos:*\n${itemsLines}`,
+      missingBlock,
+      transcriptBlock,
       `\n👉 Responder directo: https://wa.me/${params.customerPhone.replace(/\D/g, '')}`,
     ]
       .filter(Boolean)

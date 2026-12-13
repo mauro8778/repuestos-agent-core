@@ -1,6 +1,7 @@
 import { InjectQueue } from '@nestjs/bullmq';
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { ChannelType } from '@prisma/client';
 import { Queue } from 'bullmq';
 import { DebouncedTurnJob } from '../agent/agent.worker';
 
@@ -15,8 +16,14 @@ export class DebounceProducer {
     this.debounceMs = Number(config.get<string>('DEBOUNCE_MS') ?? 4500);
   }
 
-  async scheduleTurn(payload: DebouncedTurnJob): Promise<void> {
-    const jobId = `turn-${payload.tenantId}-${payload.customerPhone}`;
+  async scheduleTurn(payload: {
+    tenantId: string;
+    channel: ChannelType;
+    customerPhone: string;
+    evolutionInstance: string;
+    bufferKey: string;
+  }): Promise<void> {
+    const jobId = `turn-${payload.tenantId}-${payload.channel}-${payload.customerPhone}`;
     const existing = await this.queue.getJob(jobId);
     if (existing) {
       await existing.remove();
@@ -26,7 +33,7 @@ export class DebounceProducer {
       jobId,
       delay: this.debounceMs,
       removeOnComplete: true,
-      removeOnFail: 20,
+      removeOnFail: 50,
     });
   }
 }

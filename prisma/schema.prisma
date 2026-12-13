@@ -20,6 +20,24 @@ enum SenderRole {
   OWNER
 }
 
+enum UserRole {
+  ADMIN
+  SELLER
+}
+
+enum ChannelType {
+  WHATSAPP
+  INSTAGRAM
+  FACEBOOK
+  SIMULATOR
+}
+
+enum NotificationType {
+  NEW_MESSAGE
+  PURCHASE_ALERT
+  HUMAN_HANDOFF
+}
+
 model Tenant {
   id                 String   @id @default(uuid())
   businessName       String   @map("business_name")
@@ -29,15 +47,67 @@ model Tenant {
   excelMapping       Json     @map("excel_mapping")
   markupMultiplier   Decimal  @default(1.0) @db.Decimal(6, 3) @map("markup_multiplier")
   showPrices         Boolean  @default(true) @map("show_prices")
+  selfTestMode       Boolean  @default(true) @map("self_test_mode")
+  connectedWaPhone   String?  @map("connected_wa_phone")
   businessHours      String   @default("Lun a Vie 8:30 a 18:30 | Sáb 8:30 a 13:00") @map("business_hours")
+  address            String   @default("Av. Mitre 1450, GBA (Mostrador y Retiros)") @map("address")
+  paymentMethods     String   @default("Efectivo, transferencia bancaria (alias), Mercado Pago, débito y crédito (3 y 6 cuotas).") @map("payment_methods")
+  shippingInfo       String   @default("Retiro inmediato por mostrador, envíos en el día por moto en CABA/GBA y despachos a todo el país por Via Cargo, Andreani o Correo Argentino.") @map("shipping_info")
+  companyInfo        Json?    @map("company_info")
   active             Boolean  @default(true)
   createdAt          DateTime @default(now()) @map("created_at")
   updatedAt          DateTime @updatedAt @map("updated_at")
 
-  catalogItems  CatalogItem[]
-  conversations Conversation[]
+  users               User[]
+  socialChannels      SocialChannel[]
+  catalogItems        CatalogItem[]
+  conversations       Conversation[]
+  quickIntentExamples QuickIntentExample[]
+  notifications       Notification[]
 
   @@map("tenants")
+}
+
+model User {
+  id            String    @id @default(uuid())
+  tenantId      String    @map("tenant_id")
+  email         String    @unique
+  passwordHash  String    @map("password_hash")
+  fullName      String    @map("full_name")
+  role          UserRole  @default(SELLER)
+  whatsappPhone String?   @map("whatsapp_phone")
+  active        Boolean   @default(true)
+  lastLoginAt   DateTime? @map("last_login_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+
+  tenant                Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  assignedConversations Conversation[]
+  connectedChannels     SocialChannel[]
+
+  @@index([tenantId, role])
+  @@map("users")
+}
+
+model SocialChannel {
+  id                   String      @id @default(uuid())
+  tenantId             String      @map("tenant_id")
+  connectedByUserId    String?     @map("connected_by_user_id")
+  platform             ChannelType
+  accountIdentifier    String      @map("account_identifier")
+  displayName          String      @map("display_name")
+  authMethod           String      @default("OAUTH_META") @map("auth_method")
+  encryptedCredentials String      @map("encrypted_credentials")
+  status               String      @default("CONNECTED")
+  createdAt            DateTime    @default(now()) @map("created_at")
+  updatedAt            DateTime    @updatedAt @map("updated_at")
+
+  tenant          Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  connectedByUser User?  @relation(fields: [connectedByUserId], references: [id], onDelete: SetNull)
+
+  @@unique([tenantId, platform, accountIdentifier])
+  @@index([platform, accountIdentifier])
+  @@map("social_channels")
 }
 
 model CatalogItem {
@@ -59,20 +129,24 @@ model CatalogItem {
 }
 
 model Conversation {
-  id             String            @id @default(uuid())
-  tenantId       String            @map("tenant_id")
-  customerPhone  String            @map("customer_phone")
-  customerName   String?           @map("customer_name")
-  state          ConversationState @default(COLLECTING_VEHICLE)
-  vehicleContext Json              @default("{}") @map("vehicle_context")
-  pausedUntil    DateTime?         @map("paused_until")
-  createdAt      DateTime          @default(now()) @map("created_at")
-  updatedAt      DateTime          @updatedAt @map("updated_at")
+  id               String            @id @default(uuid())
+  tenantId         String            @map("tenant_id")
+  channel          ChannelType       @default(WHATSAPP)
+  customerPhone    String            @map("customer_phone")
+  customerName     String?           @map("customer_name")
+  assignedSellerId String?           @map("assigned_seller_id")
+  state            ConversationState @default(COLLECTING_VEHICLE)
+  vehicleContext   Json              @default("{}") @map("vehicle_context")
+  pausedUntil      DateTime?         @map("paused_until")
+  createdAt        DateTime          @default(now()) @map("created_at")
+  updatedAt        DateTime          @updatedAt @map("updated_at")
 
-  tenant   Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  messages Message[]
+  tenant         Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  assignedSeller User?          @relation(fields: [assignedSellerId], references: [id], onDelete: SetNull)
+  messages       Message[]
+  notifications  Notification[]
 
-  @@unique([tenantId, customerPhone])
+  @@unique([tenantId, channel, customerPhone])
   @@index([tenantId, pausedUntil])
   @@map("conversations")
 }
@@ -89,4 +163,42 @@ model Message {
 
   @@index([conversationId, createdAt])
   @@map("messages")
+}
+
+model QuickIntentExample {
+  id        String                      @id @default(uuid())
+  tenantId  String?                     @map("tenant_id")
+  intent    String
+  phrase    String
+  embedding Unsupported("vector(768)")?
+  createdAt DateTime                    @default(now()) @map("created_at")
+
+  tenant Tenant? @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([intent, phrase])
+  @@index([intent])
+  @@map("quick_intent_examples")
+}
+
+model Notification {
+  id              String           @id @default(uuid())
+  tenantId        String           @map("tenant_id")
+  conversationId  String?          @map("conversation_id")
+  channel         ChannelType      @default(WHATSAPP)
+  type            NotificationType
+  title           String
+  body            String
+  metadata        Json             @default("{}")
+  isRead          Boolean          @default(false) @map("is_read")
+  readByUserId    String?          @map("read_by_user_id")
+  readAt          DateTime?        @map("read_at")
+  claimedByUserId String?          @map("claimed_by_user_id")
+  createdAt       DateTime         @default(now()) @map("created_at")
+
+  tenant       Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  conversation Conversation? @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, isRead, createdAt])
+  @@index([tenantId, type, createdAt])
+  @@map("notifications")
 }

@@ -1,72 +1,149 @@
-import { Processor, WorkerHost } from '@nestjs/bullmq';
+import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
-import { ConversationState, SenderRole } from '@prisma/client';
-import { Job } from 'bullmq';
-import { CatalogSearchService } from '../catalog/catalog-search.service';
-import { EvolutionClient } from '../evolution/evolution.client';
-import { HandoffService, VehicleContext } from '../handoff/handoff.service';
+import { ChannelType, ConversationState, NotificationType, SenderRole } from '@prisma/client';
+import { Job, Queue } from 'bullmq';
+import { OutboundDispatchJob } from '../channels/outbound.worker';
+import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
-import { ResponseBuilderService } from './response-builder.service';
-import { SlotExtractorService } from './slot-extractor.service';
+import { RedisService } from '../redis/redis.service';
+import { TenantCacheService } from '../redis/tenant-cache.service';
+import { AgentTurnService } from './agent-turn.service';
+import { ImageAttachment } from './slot-extractor.service';
 
 export interface DebouncedTurnJob {
   tenantId: string;
-  conversationId: string;
+  channel: ChannelType;
   customerPhone: string;
   evolutionInstance: string;
+  bufferKey: string;
 }
 
-@Processor('agent-debounce')
+@Processor('agent-debounce', {
+  concurrency: Number(process.env.BULL_AGENT_CONCURRENCY ?? 25),
+  limiter: {
+    max: 120,
+    duration: 1000,
+  },
+})
 export class AgentWorker extends WorkerHost {
   private readonly logger = new Logger(AgentWorker.name);
 
   constructor(
     private readonly prisma: PrismaService,
-    private readonly evolution: EvolutionClient,
-    private readonly slotExtractor: SlotExtractorService,
-    private readonly catalogSearch: CatalogSearchService,
-    private readonly responseBuilder: ResponseBuilderService,
-    private readonly handoff: HandoffService,
+    private readonly redis: RedisService,
+    private readonly tenantCache: TenantCacheService,
+    private readonly agentTurn: AgentTurnService,
+    private readonly notifications: NotificationsService,
+    @InjectQueue('outbound-dispatch') private readonly outboundQueue: Queue<OutboundDispatchJob>,
   ) {
     super();
   }
 
   async process(job: Job<DebouncedTurnJob>): Promise<void> {
-    const { tenantId, conversationId, customerPhone, evolutionInstance } = job.data;
+    const { tenantId, channel, customerPhone, evolutionInstance, bufferKey } = job.data;
 
-    const conversation = await this.prisma.conversation.findUnique({
-      where: { id: conversationId },
-      include: {
-        tenant: true,
-        messages: {
-          orderBy: { createdAt: 'desc' },
-          take: 10,
+    const buffered = await this.redis.drainTurnMessages(bufferKey);
+    if (buffered.length === 0) return;
+
+    const tenant = await this.tenantCache.findById(tenantId);
+    if (!tenant || !tenant.active) return;
+
+    const latestName = [...buffered].reverse().find((m) => m.customerName)?.customerName ?? null;
+
+    const conversation = await this.prisma.conversation.upsert({
+      where: {
+        tenantId_channel_customerPhone: {
+          tenantId,
+          channel,
+          customerPhone,
         },
+      },
+      update: {
+        customerName: latestName || undefined,
+      },
+      create: {
+        tenantId,
+        channel,
+        customerPhone,
+        customerName: latestName,
       },
     });
 
-    if (!conversation || !conversation.tenant.active) return;
+    const previousMessages = await this.prisma.message.findMany({
+      where: { conversationId: conversation.id },
+      orderBy: { createdAt: 'desc' },
+      take: 8,
+      select: { senderRole: true, content: true, mediaType: true },
+    });
+
+    await this.prisma.message.createMany({
+      data: buffered.map((m) => {
+        if (m.mediaType === 'image') {
+          let cap = '';
+          try {
+            const p = JSON.parse(m.content) as { caption?: string };
+            cap = p.caption ? `: ${p.caption}` : '';
+          } catch {}
+          return {
+            conversationId: conversation.id,
+            senderRole: SenderRole.CUSTOMER,
+            mediaType: 'image',
+            content: `📷 Imagen enviada${cap}`,
+          };
+        }
+        if (m.mediaType === 'audio') {
+          return {
+            conversationId: conversation.id,
+            senderRole: SenderRole.CUSTOMER,
+            mediaType: 'audio',
+            content: '🎤 Audio de voz',
+          };
+        }
+        return {
+          conversationId: conversation.id,
+          senderRole: SenderRole.CUSTOMER,
+          mediaType: m.mediaType,
+          content: m.content,
+        };
+      }),
+    });
+
+    const previewText = buffered
+      .map((m) => {
+        if (m.mediaType === 'audio') return '🎤 Audio de voz';
+        if (m.mediaType === 'image') return '📷 Imagen enviada';
+        return m.content;
+      })
+      .join(' · ')
+      .slice(0, 140);
+
+    await this.notifications.emitAndPersist({
+      tenantId,
+      conversationId: conversation.id,
+      channel,
+      type: NotificationType.NEW_MESSAGE,
+      title: `💬 Nuevo mensaje (${channel}): ${latestName || customerPhone}`,
+      body: previewText,
+      metadata: {
+        customerPhone,
+        customerName: latestName,
+      },
+    });
 
     if (
       conversation.state === ConversationState.HUMAN_TAKEOVER &&
       conversation.pausedUntil &&
       conversation.pausedUntil > new Date()
     ) {
-      this.logger.debug(`Conversación ${conversationId} en HUMAN_TAKEOVER, omitiendo respuesta bot.`);
+      this.logger.debug(`Conversación ${conversation.id} en HUMAN_TAKEOVER, omitiendo respuesta bot.`);
       return;
     }
 
-    const recentCustomerMsgs = conversation.messages
-      .filter((m) => m.senderRole === SenderRole.CUSTOMER)
-      .slice(0, 5)
-      .reverse();
-
-    if (recentCustomerMsgs.length === 0) return;
-
     const textMessages: string[] = [];
     const audioAttachments: Array<{ base64: string; mimetype: string }> = [];
+    const imageAttachments: ImageAttachment[] = [];
 
-    for (const msg of recentCustomerMsgs) {
+    for (const msg of buffered) {
       if (msg.mediaType === 'audio') {
         try {
           const parsed = JSON.parse(msg.content) as { base64?: string; mimetype?: string };
@@ -77,116 +154,70 @@ export class AgentWorker extends WorkerHost {
             });
           }
         } catch {
-          // Si ya era texto transcrito
           textMessages.push(msg.content);
         }
+      } else if (msg.mediaType === 'image') {
+        try {
+          const parsed = JSON.parse(msg.content) as {
+            base64?: string;
+            mimetype?: string;
+            caption?: string;
+          };
+          if (parsed.base64) {
+            imageAttachments.push({
+              base64: parsed.base64,
+              mimetype: parsed.mimetype ?? 'image/jpeg',
+              caption: parsed.caption,
+            });
+          }
+        } catch {}
       } else {
         textMessages.push(msg.content);
       }
     }
 
-    const prevCtx = (conversation.vehicleContext as VehicleContext) ?? {};
-    const extracted = await this.slotExtractor.extract({
+    const recentHistory = previousMessages
+      .reverse()
+      .filter((m) => m.mediaType === 'text')
+      .map((m) => ({ role: m.senderRole, content: m.content }));
+
+    const turn = await this.agentTurn.executeTurn({
+      tenant,
+      conversation,
       textMessages,
       audioAttachments,
-      previousContext: prevCtx,
+      imageAttachments,
+      recentHistory,
+      dryRunHandoff: false,
     });
 
-    const nextVehicle: VehicleContext = {
-      brand: extracted.brand ?? prevCtx.brand ?? null,
-      model: extracted.model ?? prevCtx.model ?? null,
-      year: extracted.year ?? prevCtx.year ?? null,
-      engine: extracted.engine ?? prevCtx.engine ?? null,
-      part: extracted.part ?? prevCtx.part ?? null,
-      vinOrPlate: extracted.vinOrPlate ?? prevCtx.vinOrPlate ?? null,
-    };
+    this.logger.debug(
+      `Turno ${channel} resuelto vía ${turn.resolvedBy} (${turn.intent}) en ${turn.latencyMs}ms para ${customerPhone}`,
+    );
 
-    await this.prisma.conversation.update({
-      where: { id: conversationId },
-      data: { vehicleContext: nextVehicle as object },
-    });
-
-    let replyText = '';
-
-    if (extracted.intent === 'CONFIRM_PURCHASE') {
-      const searchQuery = [nextVehicle.part, nextVehicle.brand, nextVehicle.model, nextVehicle.engine]
-        .filter(Boolean)
-        .join(' ');
-      const matches = searchQuery
-        ? await this.catalogSearch.searchParts(
-            tenantId,
-            searchQuery,
-            Number(conversation.tenant.markupMultiplier),
-          )
-        : [];
-
-      replyText = '¡Listo! Ya le pasé tu pedido al vendedor de mostrador para coordinar el pago y la entrega.';
-      await this.handoff.notifySellerAndPause({
-        conversationId,
-        evolutionInstance,
-        sellerNotifyPhone: conversation.tenant.sellerNotifyPhone,
-        customerPhone,
-        customerName: conversation.customerName,
-        vehicle: nextVehicle,
-        reason: 'Cliente listo para cerrar compra',
-        matchedItems: matches,
-      });
-    } else if (extracted.intent === 'SHIPPING_OR_HOURS') {
-      replyText = `Nuestro horario es ${conversation.tenant.businessHours}. Hacemos envíos en zona y retiros por mostrador. ¿Buscás algún repuesto puntual?`;
-    } else {
-      const missingPrompt = this.responseBuilder.buildMissingFieldsPrompt(nextVehicle);
-      if (missingPrompt) {
-        replyText = missingPrompt;
-      } else {
-        const searchQuery = [nextVehicle.part, nextVehicle.brand, nextVehicle.model, nextVehicle.engine]
-          .filter(Boolean)
-          .join(' ');
-        const matches = await this.catalogSearch.searchParts(
+    if (turn.replyText) {
+      await this.outboundQueue.add(
+        'send-bot-reply',
+        {
           tenantId,
-          searchQuery,
-          Number(conversation.tenant.markupMultiplier),
-        );
+          channel,
+          recipient: customerPhone,
+          text: turn.replyText,
+          evolutionInstance,
+        },
+        {
+          attempts: 3,
+          backoff: { type: 'exponential', delay: 1000 },
+          removeOnComplete: true,
+        },
+      );
 
-        if (!conversation.tenant.showPrices || matches.length === 0) {
-          replyText = conversation.tenant.showPrices
-            ? this.responseBuilder.buildNoMatchReply(nextVehicle)
-            : this.responseBuilder.buildCatalogReply({
-                vehicle: nextVehicle,
-                matches: [],
-                showPrices: false,
-              });
-
-          await this.handoff.notifySellerAndPause({
-            conversationId,
-            evolutionInstance,
-            sellerNotifyPhone: conversation.tenant.sellerNotifyPhone,
-            customerPhone,
-            customerName: conversation.customerName,
-            vehicle: nextVehicle,
-            reason: matches.length === 0 ? 'Sin match directo en Excel' : 'Cotización en mostrador',
-          });
-        } else {
-          replyText = this.responseBuilder.buildCatalogReply({
-            vehicle: nextVehicle,
-            matches,
-            showPrices: true,
-          });
-          await this.prisma.conversation.update({
-            where: { id: conversationId },
-            data: { state: ConversationState.QUOTED },
-          });
-        }
-      }
-    }
-
-    if (replyText) {
-      await this.evolution.sendText(evolutionInstance, customerPhone, replyText);
       await this.prisma.message.create({
         data: {
-          conversationId,
+          conversationId: conversation.id,
           senderRole: SenderRole.BOT,
           mediaType: 'text',
-          content: replyText,
+          content: turn.replyText,
         },
       });
     }

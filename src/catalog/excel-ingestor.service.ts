@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import ExcelJS from 'exceljs';
 import { PrismaService } from '../prisma/prisma.service';
@@ -10,6 +11,15 @@ export interface ExcelColumnMapping {
   brand?: string;
   price: string;
   stock?: string;
+}
+
+interface ParsedCatalogItem {
+  sku: string;
+  rawDescription: string;
+  searchText: string;
+  partBrand: string | null;
+  basePrice: number;
+  stockQty: number | null;
 }
 
 @Injectable()
@@ -30,15 +40,7 @@ export class ExcelIngestorService {
       throw new Error('El archivo Excel no contiene hojas válidas');
     }
 
-    const items: Array<{
-      sku: string;
-      rawDescription: string;
-      searchText: string;
-      partBrand: string | null;
-      basePrice: number;
-      stockQty: number | null;
-    }> = [];
-
+    const dedupBySku = new Map<string, ParsedCatalogItem>();
     let skipped = 0;
 
     sheet.eachRow((row, rowNumber) => {
@@ -56,7 +58,7 @@ export class ExcelIngestorService {
       const brand = mapping.brand ? this.readCellString(row.getCell(mapping.brand).value) : null;
       const stock = mapping.stock ? this.readCellNumber(row.getCell(mapping.stock).value) : null;
 
-      items.push({
+      dedupBySku.set(sku, {
         sku,
         rawDescription: description,
         searchText: normalizeWorkshopTerms(`${description} ${brand ?? ''} ${sku}`),
@@ -66,35 +68,46 @@ export class ExcelIngestorService {
       });
     });
 
-    const BATCH_SIZE = 250;
-    for (let i = 0; i < items.length; i += BATCH_SIZE) {
-      const batch = items.slice(i, i + BATCH_SIZE);
-      await this.prisma.$transaction(
-        batch.map((item) =>
-          this.prisma.catalogItem.upsert({
-            where: { tenantId_sku: { tenantId, sku: item.sku } },
-            update: {
-              rawDescription: item.rawDescription,
-              searchText: item.searchText,
-              partBrand: item.partBrand,
-              basePrice: item.basePrice,
-              stockQty: item.stockQty,
-            },
-            create: {
-              tenantId,
-              sku: item.sku,
-              rawDescription: item.rawDescription,
-              searchText: item.searchText,
-              partBrand: item.partBrand,
-              basePrice: item.basePrice,
-              stockQty: item.stockQty,
-            },
-          }),
-        ),
-      );
+    const items = Array.from(dedupBySku.values());
+    const BULK_CHUNK_SIZE = 1000;
+
+    for (let i = 0; i < items.length; i += BULK_CHUNK_SIZE) {
+      const chunk = items.slice(i, i + BULK_CHUNK_SIZE);
+      const params: unknown[] = [];
+      const tuples: string[] = [];
+
+      for (const item of chunk) {
+        const base = params.length;
+        params.push(
+          randomUUID(),
+          tenantId,
+          item.sku,
+          item.rawDescription,
+          item.searchText,
+          item.partBrand,
+          item.basePrice,
+          item.stockQty,
+        );
+        tuples.push(
+          `($${base + 1}, $${base + 2}, $${base + 3}, $${base + 4}, $${base + 5}, $${base + 6}, $${base + 7}::numeric, $${base + 8}::integer, NOW())`,
+        );
+      }
+
+      const sql = `
+        INSERT INTO catalog_items (id, tenant_id, sku, raw_description, search_text, part_brand, base_price, stock_qty, updated_at)
+        VALUES ${tuples.join(', ')}
+        ON CONFLICT (tenant_id, sku) DO UPDATE SET
+          raw_description = EXCLUDED.raw_description,
+          search_text = EXCLUDED.search_text,
+          part_brand = EXCLUDED.part_brand,
+          base_price = EXCLUDED.base_price,
+          stock_qty = EXCLUDED.stock_qty,
+          updated_at = NOW()
+      `;
+      await this.prisma.$executeRawUnsafe(sql, ...params);
     }
 
-    this.logger.log(`Tenant ${tenantId}: ${items.length} artículos sincronizados (${skipped} omitidos)`);
+    this.logger.log(`Tenant ${tenantId}: ${items.length} artículos sincronizados en bulk (${skipped} omitidos)`);
     return { processed: items.length, skipped };
   }
 
