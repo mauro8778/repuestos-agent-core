@@ -16,4 +16,4 @@ RUN npm run build
 ENV NODE_ENV=production
 EXPOSE 4400
 
-CMD ["sh", "-c", "npx prisma migrate deploy && node dist/src/main"]
+CMD ["sh", "-c", "npx prisma migrate deploy && (npx tsx prisma/seed-demo.ts || true) && node dist/src/main"]

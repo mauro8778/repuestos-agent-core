@@ -1,0 +1,50 @@
+services:
+  - type: web
+    name: repuestos-agent-core
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "4400"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: repuestos-agent-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: repuestos-agent-redis
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: CREDENTIAL_ENCRYPTION_KEY
+        generateValue: true
+      - key: WEBHOOK_SECRET
+        generateValue: true
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: GEMINI_EMBEDDING_MODEL
+        value: gemini-embedding-001
+      - key: VECTOR_SIMILARITY_THRESHOLD
+        value: "0.84"
+      - key: DEBOUNCE_MS
+        value: "1500"
+      - key: HUMAN_TAKEOVER_HOURS
+        value: "12"
+
+  - type: keyvalue
+    name: repuestos-agent-redis
+    plan: free
+    maxmemoryPolicy: noeviction
+    ipAllowList: []
+
+databases:
+  - name: repuestos-agent-db
+    plan: free
+    databaseName: repuestos_agent
+    user: repuestos

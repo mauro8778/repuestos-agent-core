@@ -34,13 +34,20 @@ export class RedisService implements OnModuleDestroy {
   public readonly client: Redis;
 
   constructor(config: ConfigService) {
-    this.client = new Redis({
-      host: config.get<string>('REDIS_HOST') ?? '127.0.0.1',
-      port: Number(config.get<string>('REDIS_PORT') ?? 6381),
-      password: config.get<string>('REDIS_PASSWORD') || undefined,
-      maxRetriesPerRequest: 3,
-      enableReadyCheck: true,
-    });
+    const redisUrl = config.get<string>('REDIS_URL')?.trim();
+    this.client = redisUrl
+      ? new Redis(redisUrl, {
+          maxRetriesPerRequest: 3,
+          enableReadyCheck: true,
+          ...(redisUrl.startsWith('rediss://') ? { tls: { rejectUnauthorized: false } } : {}),
+        })
+      : new Redis({
+          host: config.get<string>('REDIS_HOST') ?? '127.0.0.1',
+          port: Number(config.get<string>('REDIS_PORT') ?? 6381),
+          password: config.get<string>('REDIS_PASSWORD') || undefined,
+          maxRetriesPerRequest: 3,
+          enableReadyCheck: true,
+        });
 
     this.client.on('error', (err) => {
       this.logger.warn(`Redis error: ${err.message}`);

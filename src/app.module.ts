@@ -24,13 +24,28 @@ import { WebhookModule } from './webhook/webhook.module';
     ConfigModule.forRoot({ isGlobal: true }),
     BullModule.forRootAsync({
       inject: [ConfigService],
-      useFactory: (config: ConfigService) => ({
-        connection: {
-          host: config.get<string>('REDIS_HOST') ?? '127.0.0.1',
-          port: Number(config.get<string>('REDIS_PORT') ?? 6381),
-          password: config.get<string>('REDIS_PASSWORD') || undefined,
-        },
-      }),
+      useFactory: (config: ConfigService) => {
+        const redisUrl = config.get<string>('REDIS_URL')?.trim();
+        if (redisUrl) {
+          const parsed = new URL(redisUrl);
+          return {
+            connection: {
+              host: parsed.hostname,
+              port: Number(parsed.port || 6379),
+              username: parsed.username || undefined,
+              password: parsed.password || undefined,
+              ...(parsed.protocol === 'rediss:' ? { tls: { rejectUnauthorized: false } } : {}),
+            },
+          };
+        }
+        return {
+          connection: {
+            host: config.get<string>('REDIS_HOST') ?? '127.0.0.1',
+            port: Number(config.get<string>('REDIS_PORT') ?? 6381),
+            password: config.get<string>('REDIS_PASSWORD') || undefined,
+          },
+        };
+      },
     }),
     PrismaModule,
     RedisModule,
